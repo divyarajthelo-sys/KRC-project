@@ -1661,6 +1661,20 @@ function getLibreOfficeCommand() {
 }
 
 function prepareForm9() {
+    const preconverted =
+        path.join(
+            DOCUMENTS_DIR,
+            "FORM 9.docx"
+        );
+
+    if (
+        fs.existsSync(
+            preconverted
+        )
+    ) {
+        return preconverted;
+    }
+
     fs.mkdirSync(
         TEMP_DIR,
         {
