@@ -84,9 +84,84 @@ app.get(
 );
 
 /*
-   Create application
+   Fallback ID generator when MySQL is unavailable so
+   document generation and ZIP downloads still work.
 */
-app.post("/api/applications", (req, res) => {
+let lastFallbackId = 0;
+
+function nextFallbackApplicationId() {
+    const now = Date.now();
+    lastFallbackId = now > lastFallbackId ? now : lastFallbackId + 1;
+    return lastFallbackId;
+}
+
+/*
+   Save application and inventors to MySQL
+*/
+async function saveApplicationToDb({
+    college_id,
+    title,
+    applicant_name,
+    applicant_address,
+    date,
+    inventors
+}) {
+    await db.ensureSchema(COLLEGES);
+    const pool = db.promise();
+
+    const [result] = await pool.query(
+        `
+        INSERT INTO applications
+        (
+            college_id,
+            title,
+            applicant_name,
+            applicant_address,
+            date
+        )
+        VALUES (?, ?, ?, ?, ?)
+        `,
+        [
+            college_id,
+            title,
+            applicant_name,
+            applicant_address,
+            date
+        ]
+    );
+
+    const applicationId = result.insertId;
+
+    if (Array.isArray(inventors) && inventors.length > 0) {
+        const values = inventors.map((inventor, index) => [
+            applicationId,
+            index + 1,
+            String(inventor.inventor_name || "").trim(),
+            String(inventor.inventor_address || "").trim()
+        ]);
+
+        await pool.query(
+            `
+            INSERT INTO inventors
+            (
+                application_id,
+                inventor_number,
+                inventor_name,
+                inventor_address
+            )
+            VALUES ?
+            `,
+            [values]
+        );
+    }
+
+    return applicationId;
+}
+
+/*
+   Create application and generate documents
+*/
+app.post("/api/applications", async (req, res) => {
 
     const {
         college_id,
@@ -170,7 +245,7 @@ app.post("/api/applications", (req, res) => {
 
     /*
        Inventors
-       The templates contain eight inventor slots.
+       The templates contain fifteen inventor slots.
     */
     const cleanInventors =
         Array.isArray(inventors)
@@ -195,7 +270,7 @@ app.post("/api/applications", (req, res) => {
             .status(400)
             .json({
                 message:
-                    "At least one inventor is required"
+                    "At least one inventor with both name and address is required"
             });
     }
 
@@ -223,219 +298,79 @@ app.post("/api/applications", (req, res) => {
             }
         ).format(new Date());
 
-    /*
-       Insert application
-    */
-    const insertApplicationSql = `
-        INSERT INTO applications
-        (
-            college_id,
-            title,
-            applicant_name,
-            applicant_address,
-            date
-        )
-        VALUES (?, ?, ?, ?, ?)
-    `;
+    const trimmedTitle = String(title).trim();
+    const trimmedApplicantName = String(applicant_name).trim();
+    const trimmedApplicantAddress = String(applicant_address).trim();
 
-    db.query(
-        insertApplicationSql,
-        [
-            Number(college_id),
-            String(title).trim(),
-            String(
-                applicant_name
-            ).trim(),
-            String(
-                applicant_address
-            ).trim(),
-            submissionDate
-        ],
-        (err, result) => {
+    let applicationId;
+    let savedToDatabase = true;
 
-            if (err) {
-                console.error(err);
-
-                return res
-                    .status(500)
-                    .json({
-                        message:
-                            "Application save failed"
-                    });
-            }
-
-            const applicationId =
-                result.insertId;
-
-            /*
-               Save inventors
-            */
-            saveInventors(
-                applicationId,
-                cleanInventors,
-                (inventorError) => {
-
-                    if (inventorError) {
-                        return res
-                            .status(500)
-                            .json({
-                                message:
-                                    "Inventor save failed",
-                                applicationId
-                            });
-                    }
-
-                    /*
-                       Generate documents
-                    */
-                    try {
-
-                        const files =
-                            generateAll(
-                                {
-                                    college_id:
-                                        Number(
-                                            college_id
-                                        ),
-
-                                    title:
-                                        String(
-                                            title
-                                        ).trim(),
-
-                                    applicant_name:
-                                        String(
-                                            applicant_name
-                                        ).trim(),
-
-                                    applicant_address:
-                                        String(
-                                            applicant_address
-                                        ).trim(),
-
-                                    date:
-                                        submissionDate,
-
-                                    inventors:
-                                        cleanInventors
-                                },
-                                applicationId
-                            );
-
-                        return res
-                            .status(201)
-                            .json({
-                                message:
-                                    "Application saved and documents generated",
-
-                                applicationId,
-
-                                files
-                            });
-
-                    } catch (generationError) {
-
-                        console.error(
-                            generationError
-                        );
-
-                        fs.readdirSync(
-                            GENERATED_DIR
-                        )
-                            .filter(
-                                (filename) =>
-                                    filename.endsWith(
-                                        `_${applicationId}.docx`
-                                    )
-                            )
-                            .forEach(
-                                (filename) =>
-                                    fs.unlinkSync(
-                                        path.join(
-                                            GENERATED_DIR,
-                                            filename
-                                        )
-                                    )
-                            );
-
-                        return res
-                            .status(503)
-                            .json({
-                                message:
-                                    "Application saved, but document generation failed",
-
-                                applicationId,
-
-                                error:
-                                    generationError.message
-                            });
-                    }
-                }
-            );
-        }
-    );
-});
-
-/*
-   Save inventors
-*/
-function saveInventors(
-    applicationId,
-    inventors,
-    callback
-) {
-
-    if (
-        !Array.isArray(inventors) ||
-        inventors.length === 0
-    ) {
-        return callback();
+    try {
+        applicationId = await saveApplicationToDb({
+            college_id: Number(college_id),
+            title: trimmedTitle,
+            applicant_name: trimmedApplicantName,
+            applicant_address: trimmedApplicantAddress,
+            date: submissionDate,
+            inventors: cleanInventors
+        });
+    } catch (dbErr) {
+        console.warn(
+            "Database save failed, generating documents with fallback ID:",
+            dbErr.message
+        );
+        savedToDatabase = false;
+        applicationId = nextFallbackApplicationId();
     }
 
-    const values =
-        inventors.map(
-            (inventor, index) => [
-                applicationId,
-                index + 1,
-
-                String(
-                    inventor.inventor_name ||
-                    ""
-                ).trim(),
-
-                String(
-                    inventor.inventor_address ||
-                    ""
-                ).trim()
-            ]
+    /*
+       Generate documents
+    */
+    try {
+        const files = generateAll(
+            {
+                college_id: Number(college_id),
+                title: trimmedTitle,
+                applicant_name: trimmedApplicantName,
+                applicant_address: trimmedApplicantAddress,
+                date: submissionDate,
+                inventors: cleanInventors
+            },
+            applicationId
         );
 
-    db.query(
-        `
-        INSERT INTO inventors
-        (
-            application_id,
-            inventor_number,
-            inventor_name,
-            inventor_address
-        )
-        VALUES ?
-        `,
-        [values],
-        (err) => {
+        return res
+            .status(201)
+            .json({
+                message: savedToDatabase
+                    ? "Application saved and documents generated"
+                    : "Documents generated successfully",
+                applicationId,
+                savedToDatabase,
+                files
+            });
+    } catch (generationError) {
+        console.error(generationError);
 
-            if (err) {
-                console.error(err);
+        fs.readdirSync(GENERATED_DIR)
+            .filter((filename) =>
+                filename.endsWith(`_${applicationId}.docx`)
+            )
+            .forEach((filename) =>
+                fs.unlinkSync(
+                    path.join(GENERATED_DIR, filename)
+                )
+            );
 
-                return callback(
-                    err
-                );
-            }
-
-            callback();
-        }
-    );
-}
+        return res
+            .status(503)
+            .json({
+                message: "Document generation failed",
+                applicationId,
+                error: generationError.message
+            });
+    }
+});
 
 /*
    A generated file is stored on disk as
@@ -628,6 +563,46 @@ app.get(
 );
 
 /*
+   Download a single generated document
+   under its original display name
+*/
+app.get(
+    "/api/applications/:id/documents/:filename",
+    (req, res) => {
+
+        const id = Number(req.params.id);
+        const filename = path.basename(req.params.filename || "");
+
+        if (
+            !Number.isInteger(id) ||
+            id <= 0 ||
+            !filename.endsWith(`_${id}.docx`)
+        ) {
+            return res
+                .status(400)
+                .json({
+                    message: "Invalid document request"
+                });
+        }
+
+        const filePath = path.join(GENERATED_DIR, filename);
+
+        if (!fs.existsSync(filePath)) {
+            return res
+                .status(404)
+                .json({
+                    message: "Document not found"
+                });
+        }
+
+        return res.download(
+            filePath,
+            getDisplayName(filename, id)
+        );
+    }
+);
+
+/*
    Get all applications
 */
 app.get(
@@ -680,6 +655,17 @@ app.listen(
         console.log(
             `KRC Backend running on http://localhost:${PORT}`
         );
+
+        db.ensureSchema(COLLEGES)
+            .then(() => {
+                console.log("Database schema verified");
+            })
+            .catch((err) => {
+                console.warn(
+                    "Database unavailable at startup (documents will still generate without DB persistence):",
+                    err.message
+                );
+            });
 
         /*
            Warm up the FORM 9 LibreOffice

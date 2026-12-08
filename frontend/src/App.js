@@ -7,12 +7,18 @@ const RAW_API =
 
 const API = RAW_API.replace(/\/+$/, "");
 
+function getTodayDate() {
+  return new Date().toLocaleDateString("en-CA");
+}
+
 function App() {
   const [page, setPage] = useState("generate");
   const [colleges, setColleges] = useState([]);
+  const [collegesLoading, setCollegesLoading] = useState(true);
   const [documents, setDocuments] = useState([]);
   const [applicationId, setApplicationId] = useState(null);
   const [message, setMessage] = useState("");
+  const [messageType, setMessageType] = useState("success");
   const [loading, setLoading] = useState(false);
 
   const [form, setForm] = useState({
@@ -20,7 +26,7 @@ function App() {
     title: "",
     applicant_name: "",
     applicant_address: "",
-    date: new Date().toISOString().split("T")[0],
+    date: getTodayDate(),
     inventors: [
       {
         inventor_name: "",
@@ -30,8 +36,11 @@ function App() {
   });
 
   useEffect(() => {
-    fetch(`${API}/api/colleges`)
-      .then(async (res) => {
+    let cancelled = false;
+
+    async function loadColleges(attempt = 0) {
+      try {
+        const res = await fetch(`${API}/api/colleges`);
         const data = await res.json();
 
         if (!res.ok) {
@@ -46,16 +55,38 @@ function App() {
           );
         }
 
-        return data;
-      })
-      .then((data) => setColleges(data))
-      .catch((error) => {
-        setColleges([]);
-        setMessage(
-          error.message || "Backend connection failed"
-        );
-      });
+        if (!cancelled) {
+          setColleges(data);
+          setCollegesLoading(false);
+        }
+      } catch (error) {
+        if (attempt < 1 && !cancelled) {
+          setTimeout(() => loadColleges(attempt + 1), 1500);
+          return;
+        }
+
+        if (!cancelled) {
+          setColleges([]);
+          setCollegesLoading(false);
+          setMessageType("error");
+          setMessage(
+            error.message || "Backend connection failed"
+          );
+        }
+      }
+    }
+
+    loadColleges();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  function navigateTo(nextPage) {
+    setMessage("");
+    setPage(nextPage);
+  }
 
   function selectCollege(e) {
     const id = e.target.value;
@@ -153,11 +184,13 @@ function App() {
 
       setDocuments(data.files || []);
       setApplicationId(data.applicationId || null);
+      setMessageType("success");
       setMessage(
         "Documents generated successfully."
       );
       setPage("documents");
     } catch (error) {
+      setMessageType("error");
       setMessage(error.message);
     }
 
@@ -190,21 +223,21 @@ function App() {
         <nav className="nav-links">
           <button
             type="button"
-            onClick={() => setPage("dashboard")}
+            onClick={() => navigateTo("dashboard")}
           >
             Dashboard
           </button>
 
           <button
             type="button"
-            onClick={() => setPage("generate")}
+            onClick={() => navigateTo("generate")}
           >
             Generate Document
           </button>
 
           <button
             type="button"
-            onClick={() => setPage("documents")}
+            onClick={() => navigateTo("documents")}
           >
             My Documents
           </button>
@@ -216,7 +249,10 @@ function App() {
       <main className="container">
 
         {message && (
-          <div className="message">
+          <div
+            className={`message ${messageType === "error" ? "error" : ""}`}
+            role={messageType === "error" ? "alert" : "status"}
+          >
             {message}
           </div>
         )}
@@ -244,7 +280,7 @@ function App() {
                 type="button"
                 className="primary"
                 onClick={() =>
-                  setPage("generate")
+                  navigateTo("generate")
                 }
               >
                 Generate Document
@@ -302,7 +338,9 @@ function App() {
                       required
                     >
                       <option value="">
-                        Select College
+                        {collegesLoading
+                          ? "Loading colleges..."
+                          : "Select College"}
                       </option>
 
                       {colleges.map((college) => (
@@ -455,6 +493,7 @@ function App() {
                               )
                             }
                             placeholder="Enter inventor name"
+                            required
                           />
                         </div>
 
@@ -475,6 +514,7 @@ function App() {
                               )
                             }
                             placeholder="Enter inventor address"
+                            required
                           />
                         </div>
 
@@ -501,9 +541,7 @@ function App() {
                     title: "",
                     applicant_name: "",
                     applicant_address: "",
-                    date: new Date()
-                      .toISOString()
-                      .split("T")[0],
+                    date: getTodayDate(),
                     inventors: [
                       {
                         inventor_name: "",
@@ -583,6 +621,18 @@ function App() {
                         </div>
 
                       </div>
+
+                      <a
+                        href={
+                          applicationId
+                            ? `${API}/api/applications/${applicationId}/documents/${encodeURIComponent(doc.filename)}`
+                            : `${API}${doc.url}`
+                        }
+                        download={doc.displayName || doc.filename}
+                        className="download"
+                      >
+                        ⬇ Download
+                      </a>
 
                     </div>
 
